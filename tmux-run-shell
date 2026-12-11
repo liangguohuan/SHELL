@@ -1,41 +1,212 @@
-#!/bin/bash
-# Breif: 
-#   tmux run-shell action exec complicate command cause chaos.
-#   maybe is the command str contains some specail char like (`"'),
-#   it seems like the command would be cache.
-# 
+#!/usr/bin/env bash
+# Brief:
+#   Small dispatcher for tmux key bindings that need more than a one-liner.
+#
+#   Inline `run-shell` strings are fragile: tmux re-expands the command, so
+#   quotes, `#{}` formats and shell pipes get mangled and mistakes are hard
+#   to debug. Keep the logic here, bind `tmux-run-shell <action>` instead.
+#
+# Actions:
+#   lastwindow       jump to the window with the highest index
+#   getactivewindow  print the name of the active window
+#   getwindowlist    percol window picker (run it inside a split pane)
+#   getsessionlist   percol session picker (run it inside a split pane)
+#   getkeylist       percol key-binding viewer (run it inside a split pane)
+#   copy             copy the newest tmux buffer to the system clipboard
+#   paste            paste the system clipboard into the current pane
+#   clear            clear the screen and the pane scrollback
+
+set -o pipefail
 
 ########################################################################
 #=> common libs
 ########################################################################
-source "$HOME/CodeHub/SHELL/libs/bootstrap.sh"
+: "${SHELL_LIBS:=$HOME/CodeHub/SHELL/libs}"
+# shellcheck source=/dev/null
+[[ -r "$SHELL_LIBS/bootstrap.sh" ]] && source "$SHELL_LIBS/bootstrap.sh"
 
-case "$1" in
-    lastwindow)
-        tmux select-window -t `tmux list-windows | sed -n '$p' | awk -F ':' '{print $1}'`
+########################################################################
+#=> helpers
+########################################################################
+
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+# Show a short message on the tmux status line.
+notify() {
+    tmux display-message "tmux-run-shell: $*" 2>/dev/null
+}
+
+# Read candidate lines from stdin and print the one chosen in percol.
+# $1 = index of the line the cursor starts on (empty means the first one).
+pick_line() {
+    if [[ -n ${1:-} ]]; then
+        percol --initial-index "$1"
+    else
+        percol
+    fi
+}
+
+require_percol() {
+    have percol && return 0
+    notify 'percol is not installed'
+    return 1
+}
+
+# Clipboard backends: macOS, X11 (xsel/xclip) and Wayland.
+clipboard_copy() {
+    if have pbcopy; then
+        pbcopy
+    elif have xsel; then
+        xsel -ib
+    elif have xclip; then
+        xclip -selection clipboard -in
+    elif have wl-copy; then
+        wl-copy
+    else
+        return 1
+    fi
+}
+
+clipboard_paste() {
+    if have pbpaste; then
+        pbpaste
+    elif have xsel; then
+        xsel -ob
+    elif have xclip; then
+        xclip -selection clipboard -out
+    elif have wl-paste; then
+        wl-paste --no-newline
+    else
+        return 1
+    fi
+}
+
+########################################################################
+#=> actions
+########################################################################
+
+do_lastwindow() {
+    local index
+    index=$(tmux list-windows -F '#{window_index}' 2>/dev/null | tail -n 1)
+    if [[ -z $index ]]; then
+        notify 'no window to select'
+        return 1
+    fi
+    tmux select-window -t "$index"
+}
+
+do_getactivewindow() {
+    tmux display-message -p '#{window_name}'
+}
+
+do_getwindowlist() {
+    local lines active initial picked index
+    lines=$(tmux list-windows -F '#{window_index}: #{window_name}#{window_flags} (#{window_panes} panes)' 2>/dev/null) || return 1
+    [[ -n $lines ]] || return 0
+
+    # Start the cursor on the active window.
+    active=$(tmux display-message -p '#{window_index}' 2>/dev/null)
+    initial=$(printf '%s\n' "$lines" | awk -v active="$active" -F: '$1 == active { print NR - 1; exit }')
+
+    require_percol || return 1
+    picked=$(printf '%s\n' "$lines" | pick_line "$initial")
+    [[ -n $picked ]] || return 0
+
+    index=${picked%%:*}
+    [[ -n $index ]] || return 0
+    tmux select-window -t "$index"
+}
+
+do_getsessionlist() {
+    local lines initial picked name
+    lines=$(tmux list-sessions 2>/dev/null) || return 1
+    [[ -n $lines ]] || return 0
+
+    # Start the cursor on the attached session(s).
+    initial=$(printf '%s\n' "$lines" | awk '/attached/ { print NR - 1; exit }')
+
+    require_percol || return 1
+    picked=$(printf '%s\n' "$lines" | pick_line "$initial")
+    [[ -n $picked ]] || return 0
+
+    # Session names cannot contain ':', the first field is the name.
+    name=${picked%%:*}
+    [[ -n $name ]] || return 0
+    tmux switch-client -t "$name"
+}
+
+# Just a pager: the pane running this closes as soon as the script exits.
+do_getkeylist() {
+    require_percol || return 1
+    tmux list-keys 2>/dev/null | percol
+}
+
+do_copy() {
+    local data
+    if ! data=$(tmux save-buffer - 2>/dev/null); then
+        notify 'no tmux buffer to copy'
+        return 1
+    fi
+    if ! printf '%s' "$data" | clipboard_copy; then
+        notify 'could not write to the system clipboard'
+        return 1
+    fi
+}
+
+do_paste() {
+    local data
+    if ! data=$(clipboard_paste); then
+        notify 'could not read the system clipboard'
+        return 1
+    fi
+    if [[ -z $data ]]; then
+        notify 'the clipboard is empty'
+        return 1
+    fi
+    tmux set-buffer -- "$data" || return 1
+    # -p wraps the data in bracketed-paste codes when the program asks for it.
+    tmux paste-buffer -p
+}
+
+do_clear() {
+    clear 2>/dev/null || printf '\033[H\033[2J'
+    tmux clear-history
+}
+
+usage() {
+    cat <<'EOF'
+usage: tmux-run-shell <action>
+
+actions:
+  lastwindow       jump to the window with the highest index
+  getactivewindow  print the name of the active window
+  getwindowlist    percol window picker (run it inside a split pane)
+  getsessionlist   percol session picker (run it inside a split pane)
+  getkeylist       percol key-binding viewer (run it inside a split pane)
+  copy             copy the newest tmux buffer to the system clipboard
+  paste            paste the system clipboard into the current pane
+  clear            clear the screen and the pane scrollback
+EOF
+}
+
+########################################################################
+#=> dispatch
+########################################################################
+
+case "${1:-}" in
+    lastwindow)      do_lastwindow ;;
+    getactivewindow) do_getactivewindow ;;
+    getwindowlist)   do_getwindowlist ;;
+    getsessionlist)  do_getsessionlist ;;
+    getkeylist)      do_getkeylist ;;
+    copy)            do_copy ;;
+    paste)           do_paste ;;
+    clear)           do_clear ;;
+    -h|--help|help)  usage ;;
+    *)
+        usage >&2
+        exit 2
         ;;
-    getactivewindow)
-        tmux list-windows | egrep -o ' \w+\* ' | tr -d '*' 
-        ;;
-    getwindowlist)
-        tmux lsw | sed 's/^/ /g' | percol --initial-index $(tmux lsw | awk '/ .+-/ {print NR-1}') \
-                 | cut -d':' -f 1 | tr -d '\n' | xargs -0 tmux select-window -t
-        ;;
-    getsessionlist)
-        tmux ls | sed 's/^/ /g' | percol --initial-index $(tmux ls | awk '/attached/ {print NR-1}') \
-                | cut -d':' -f 1 | tr -d '\n' | xargs -0 tmux switch-client -t
-        ;;
-    getkeylist)
-        tmux list-keys | sed 's/^/ /g' | percol | xargs -i tmux kill-pane
-        ;;
-    copy)
-        tmux save-buffer - | xsel -ib
-        ;;
-    paste)
-        tmux set-buffer "$(xsel -ob)"; tmux paste-buffer
-        ;;
-    clear)
-        clear && tmux clear-history
-        ;;
-    *) echo "NONE" ;;
 esac
